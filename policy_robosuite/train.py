@@ -11,9 +11,10 @@ from contextlib import nullcontext
 import h5py
 from pathlib import Path
 
-from utils import load_data, compute_dict_mean, set_seed, detach_dict, constant_schedule, cleanup_ckpt, get_last_ckpt, cosine_schedule_with_warmup
+from utils import load_data, compute_dict_mean, set_seed, detach_dict, constant_schedule, cleanup_ckpt, get_last_ckpt, cosine_schedule_with_warmup, get_rng_state, set_rng_state
 from models.act import ACTPolicy
 from eval import Evaluator
+from gpu_profile import apply_gpu_profile
 from models.dp import DiffusionPolicy
 from models.smolvla import SmolVLAPolicyWrapper
 
@@ -85,14 +86,23 @@ def main(args, ckpt=None):
     
     
     epoch = 0
+    resumed_at = None
     if ckpt is not None:
         policy.load_state_dict(ckpt['model_state_dict'])
         if 'optimizer_state_dict' in ckpt:
             optimizer.load_state_dict(ckpt['optimizer_state_dict'])
         if 'scheduler_state_dict' in ckpt:
             scheduler.load_state_dict(ckpt['scheduler_state_dict'])
-        epoch = ckpt['epoch'] + 1
-        print(f"Resumed from checkpoint at epoch {ckpt['epoch']}")
+        if 'rng_state' in ckpt:
+            # The checkpoint is written before the training pass of ckpt['epoch'], so redo that
+            # epoch's training with the RNG exactly as it was (val/eval/save for it already ran).
+            set_rng_state(ckpt['rng_state'])
+            epoch = ckpt['epoch']
+            resumed_at = epoch
+        else:
+            # Old checkpoints (no RNG state): original behaviour.
+            epoch = ckpt['epoch'] + 1
+        print(f"Resumed from checkpoint at epoch {ckpt['epoch']}; continuing at epoch {epoch}")
     
     pbar = tqdm.tqdm(total=args.num_epochs, desc="Training")
     pbar.update(epoch)
@@ -104,8 +114,10 @@ def main(args, ckpt=None):
             print("⚠️  Render fault detected; rebuilding context")
             env.reset()
 
+        first_iter_after_resume = (epoch == resumed_at)
+
         # Validation
-        if epoch % 10 == 0:
+        if epoch % 10 == 0 and not first_iter_after_resume:
             with torch.inference_mode():
                 policy.eval()
                 epoch_dicts = []
@@ -118,7 +130,7 @@ def main(args, ckpt=None):
                     wandb.log({f'val_{k}': v.item()}, step=epoch)
 
         # Evaluation
-        if epoch % args.eval_every == 0:
+        if epoch % args.eval_every == 0 and not first_iter_after_resume:
             policy.eval()
             for pose_file in args.pose_files:
                 pose_name = pose_file[:-5]  # Remove .json extension
@@ -144,9 +156,10 @@ def main(args, ckpt=None):
                     json.dump(evaluator.success_by_seed, f, indent=2)
 
         # Save checkpoint
-        if epoch % args.save_every == 0:
+        if epoch % args.save_every == 0 and not first_iter_after_resume:
             checkpoint_path = os.path.join(args.ckpt_dir, f'epoch_{epoch}.pth')
             torch.save({
+                'rng_state': get_rng_state(),
                 'epoch': epoch, 
                 'model_state_dict': policy.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
@@ -156,7 +169,7 @@ def main(args, ckpt=None):
             }, checkpoint_path)
             cleanup_ckpt(args.ckpt_dir, keep=3)  # Keep last 3 checkpoints
 
-            if time.time() - start_time > 7.5 * 60 * 60:
+            if time.time() - start_time > args.time_limit_hours * 60 * 60:
                 print(f"⏰ Time limit reached ({(time.time() - start_time)/3600:.1f} hours). Exiting...")
                 break
 
@@ -168,6 +181,7 @@ def main(args, ckpt=None):
         # Training
         train_history = []
         policy.train()
+        train_dataloader.dataset.set_epoch(epoch)  # pose-noise re-draw key; no-op when pose noise is off
         for data in train_dataloader:
             with torch.autocast("cuda", dtype=torch.bfloat16) if args.use_fp16 else nullcontext():
                 forward_dict = policy(data)
@@ -227,7 +241,10 @@ if __name__ == '__main__':
     parser.add_argument('--eval_start_epoch', type=int, default=20_000, help='start evaluating 50 at this epoch')
     parser.add_argument('--lr', type=float, default=2e-5, help='lr')
     parser.add_argument('--save_every', type=int, default=1000, help='save checkpoint every N epochs')
-    parser.add_argument('--use_fp16', default=True, type=str2bool, help='use mixed precision bf16 training')
+    parser.add_argument('--time_limit_hours', type=float, default=7.5, help='exit at the first checkpoint after this many hours (resume by relaunching)')
+    parser.add_argument('--use_fp16', default=True, type=str2bool, help='use mixed precision bf16 training (auto-off on GPUs without native bf16, e.g. T4)')
+    parser.add_argument('--gpu_preference', type=str, default='A100,L4,T4', help='accepted GPUs, best first (matched against the device name)')
+    parser.add_argument('--gpu_strict', default=True, type=str2bool, help='1: stop if the GPU is not in --gpu_preference')
     
     # Dataloader config
     parser.add_argument('--transform', type=str, default='crop', choices=['crop', 'id', 'crop_jitter'], 
@@ -235,6 +252,13 @@ if __name__ == '__main__':
     parser.add_argument('--prob_drop_proprio', default=1., type=float, help='probability to drop proprio')
     parser.add_argument('--use_cam_pose', default=False, type=str2bool, help='otherwise mask to 0')
     parser.add_argument('--original', default=False, type=str2bool, help='visually same as original lift')
+
+    # Pose-noise augmentation (B3/B4). Only the pose used for the Plücker ray map is perturbed.
+    parser.add_argument('--pose_noise', default=False, type=str2bool, help='perturb the ray-map pose (B3/B4); 0 reproduces B2')
+    parser.add_argument('--pose_noise_p_clean', type=float, default=0.25, help='probability an (episode, view) stays clean')
+    parser.add_argument('--pose_noise_sigma_t_max_cm', type=float, default=2.0, help='sigma_t ~ U[0, max] cm')
+    parser.add_argument('--pose_noise_sigma_r_max_deg', type=float, default=5.0, help='sigma_r ~ U[0, max] deg')
+    parser.add_argument('--pose_noise_redraw_per_epoch', default=True, type=str2bool, help='1: re-draw each epoch (fixed within the episode); 0: one draw for the whole run')
 
 
     # ACT model config
@@ -269,6 +293,7 @@ if __name__ == '__main__':
     parser.add_argument('--train_expert_only', type=str2bool, default=False, help='train only the action expert; freeze VLM')
 
     args = parser.parse_args()
+    apply_gpu_profile(args)
 
     group = args.name[:-7] # remove the seed from the name
 
@@ -294,10 +319,15 @@ if __name__ == '__main__':
     
     # Check for existing checkpoint to resume
     ckpt_path = get_last_ckpt(args.ckpt_dir)
+
+    # One line per launch: a resumed run can land on a different GPU / precision.
+    with open(os.path.join(args.ckpt_dir, 'gpu_sessions.jsonl'), 'a') as f:
+        f.write(json.dumps({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'gpu': args.gpu_name,
+                            'use_fp16': args.use_fp16, 'resume_from': ckpt_path}) + '\n')
     
     if ckpt_path is not None:
         print(f"Resuming from checkpoint: {ckpt_path}")
-        ckpt = torch.load(ckpt_path)
+        ckpt = torch.load(ckpt_path, weights_only=False)  # our own file; holds numpy RNG state
         wandb_id = ckpt['wandb_id']
         wandb.init(project='test', id=wandb_id, resume='must', group=group)
         main(args, ckpt)

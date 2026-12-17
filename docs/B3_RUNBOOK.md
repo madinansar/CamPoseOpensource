@@ -1,0 +1,77 @@
+# B3 / B4 runbook (uncertainty-aware camera conditioning)
+
+Branch: `b3-pose-noise` on https://github.com/madinansar/CamPoseOpensource
+
+Open the Colab notebook directly:
+https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_loader_check_and_pilot.ipynb
+
+## Get the code on another PC
+
+```bash
+git clone -b b3-pose-noise https://github.com/madinansar/CamPoseOpensource.git
+cd CamPoseOpensource
+# CPU-only unit tests (no robosuite needed): needs numpy scipy torch einops pytest
+pip install numpy scipy torch einops pytest pillow
+python -m pytest policy_robosuite/tests -q
+# Ray-map picture (clean vs noisy), CPU:
+python policy_robosuite/tools/check_pose_noise.py raymap --cam 0 --sigma_t_cm 2 --sigma_r_deg 5
+```
+
+Already cloned: `git fetch && git checkout b3-pose-noise && git pull`.
+
+## What is in the branch
+
+| File | What |
+|---|---|
+| `policy_robosuite/pose_noise.py` | `sample_noise_scales`, `sample_offset`, `perturb_pose`, `pose_error`, keyed RNG |
+| `policy_robosuite/utils.py` | Loader hook: only the ray-map pose is perturbed; RGB uses the true pose. Batches carry `pose_noise_sigma` [num_cam, 2] (cm, deg) for B4 |
+| `policy_robosuite/train.py` | `--pose_noise*` flags, per-epoch re-draw, exact resume (RNG state in checkpoints), `--time_limit_hours`, GPU check |
+| `policy_robosuite/gpu_profile.py` | GPU order A100 > L4 > T4; stops on other GPUs (`--gpu_strict 0` to allow); T4 -> fp32 |
+| `policy_robosuite/tests/test_pose_noise.py` | 13 CPU tests (bit-identical at sigma=0, mean magnitude ~1.596 sigma, orthonormality, axes) |
+| `policy_robosuite/tools/check_pose_noise.py` | `raymap` (CPU picture) and `loader` (GPU + robosuite end-to-end check) |
+| `colab/b3_loader_check_and_pilot.ipynb` | Colab: install, demos to Drive, tests, loader check, pilot with resume test |
+
+## Colab steps (the notebook does these in order)
+
+0. Edit the config cell: `SEED`, `B2_FLAGS` (must equal B2's real command), `USE_WANDB`.
+1. Runtime > Change runtime type: **A100**, else **L4**, else **T4**. Code cannot choose; it checks and stops on others.
+   T4 runs fp32 (no native bf16); record that.
+2. Mount Drive. Everything persistent goes in `MyDrive/campose/` (demos, checkpoints, check images).
+3. Clone the branch. SSH submodule URLs are rewritten to HTTPS. Private repo: Colab secret `GITHUB_TOKEN`.
+4. pip install + `pip install -e robosuite_source`; `MUJOCO_GL=egl`.
+5. Demos: downloaded once to Drive (same gdown folder as `setup.sh`), copied to `/content/demos`.
+6. Unit tests: must pass.
+7. Loader check: must print `OK: ... samples checked`. Look at the RGB | clean | noisy images.
+8. Pilot: 8a trains epochs 0-100, 8b must print `Resumed from checkpoint at epoch 100; continuing at epoch 100`
+   and run to epoch 300. After a disconnect: rerun cells 0-5 and 8b.
+9. Loss curves should look like B2's early curves; eval success at epochs 0 and 300 is printed.
+
+## Full B3 run (after a good pilot)
+
+Same command as the pilot with the pilot-only flags removed:
+
+```bash
+python policy_robosuite/train.py --name b3_seed_<S> --seed <S> --dataset_dir /content/demos \
+  --ckpt_dir /content/drive/MyDrive/campose/checkpoints/b3_seed_<S> \
+  <B2 flags> --pose_noise 1 --num_epochs <B2's epochs> --save_every 250 --time_limit_hours 11
+```
+
+Relaunch the identical command after each session ends; it resumes from the newest `epoch_*.pth`.
+`gpu_sessions.jsonl` in the checkpoint folder records GPU and precision per session.
+
+## Decisions (recorded)
+
+- **Noise re-drawn every epoch** (`--pose_noise_redraw_per_epoch 1`), fixed within an (episode, view).
+  An epoch draws one frame per demo, so persistence across frames only matters at eval; a single draw for
+  the whole run would give only ~600 offsets. Validation uses one fixed draw so val loss is comparable.
+- RNG key: (seed, split, global demo index, camera index, epoch). B3 and B4 with the same seed get identical offsets.
+- Translation in base axes (base rotation read from `robot0_base`), rotation in camera axes (right-multiplied).
+
+## Open items
+
+- Get B2's exact launch command (epochs: paper used 20001, plan says 10k; seeds).
+- Validation uses `test_cameras[0..11]`, which overlap the eval scene-camera pairs. Team decision needed.
+- `wandb.init(resume='must')`: if offline resume fails in 8b, set `USE_WANDB=True` (needs `WANDB_API_KEY` secret).
+- B4 (next): append (sigma_t/2, sigma_r/5) to qpos **after** the proprio drop (`prob_drop_proprio` defaults to 1.0,
+  so qpos is always zeroed); `--obs_dim 9`; same in eval.
+- Mehmet's eval code is not in this fork yet.

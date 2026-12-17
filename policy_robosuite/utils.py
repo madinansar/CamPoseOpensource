@@ -13,6 +13,8 @@ from torch.utils.data import Dataset, DataLoader
 import torchvision.transforms.functional as TF
 import torchvision.transforms as T
 from cam_embedding import PluckerEmbedder
+from pose_noise import (PoseNoiseConfig, SPLIT_TRAIN, SPLIT_VAL, episode_view_rng,
+                        draw_episode_view_noise, perturb_c2w)
 
 from eval import to_mp4
 
@@ -25,6 +27,24 @@ def set_seed(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+def get_rng_state():
+    """Python, numpy, torch CPU and CUDA RNG states, for exact resume."""
+    state = {
+        'python': random.getstate(),
+        'numpy': np.random.get_state(),
+        'torch': torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state['cuda'] = torch.cuda.get_rng_state_all()
+    return state
+
+def set_rng_state(state):
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'])
+    if 'cuda' in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state['cuda'])
 
 def compute_dict_mean(dict_list):
     """Compute the mean value for each key in a list of dictionaries."""
@@ -246,7 +266,7 @@ class EpisodicDataset(Dataset):
     Renders images on-the-fly with dynamic camera poses and Plucker embeddings.
     """
     def __init__(self, demo_indices, norm_stats, args, camera_poses_file=None,
-                 max_seq_length=None, transform="id", env=None):
+                 max_seq_length=None, transform="id", env=None, split=SPLIT_TRAIN):
         """
         Args:
             demo_indices (list): List of demonstration indices to use
@@ -264,6 +284,9 @@ class EpisodicDataset(Dataset):
         self.image_size = 256  # Standard image size
         self.use_plucker = args.use_plucker
         self.num_cameras = args.num_side_cam
+        self.split = split
+        self.epoch = 0
+        self.pose_noise = pose_noise_config_from_args(args)
         
         if not self.args.default_cam:
             poses_path = os.path.join(self.args.camera_poses_dir, camera_poses_file)
@@ -303,6 +326,15 @@ class EpisodicDataset(Dataset):
 
         self.env = env
 
+        self.R_world_base = None
+        if self.pose_noise.enabled:
+            if not self.use_plucker or self.args.default_cam:
+                raise ValueError("pose_noise needs use_plucker=1 and default_cam=0")
+            if self.args.use_cam_pose:
+                raise ValueError("pose_noise does not perturb the cam_extrinsics tokens; do not combine with use_cam_pose")
+            self.R_world_base = _get_robot_base_rotation(env)
+            print(f"[pose_noise] split={split} {self.pose_noise.to_dict()} R_world_base=\n{self.R_world_base}")
+
         if max_seq_length is None:
             self.max_seq_length = max(self.demo_lengths)
         else:
@@ -323,6 +355,20 @@ class EpisodicDataset(Dataset):
             
     def __len__(self):
         return len(self.demo_indices)
+
+    def set_epoch(self, epoch):
+        """Used for per-epoch re-drawing of the pose noise. No effect when pose noise is off."""
+        self.epoch = int(epoch)
+
+    def _plucker_pose(self, cam_pose, demo_idx, cam_idx):
+        """Pose used to build the ray map, plus the generating scales (sigma_t_cm, sigma_r_deg)."""
+        if not self.pose_noise.enabled:
+            return cam_pose, (0.0, 0.0)
+        epoch_key = self.epoch if (self.pose_noise.redraw_per_epoch and self.split == SPLIT_TRAIN) else 0
+        rng = episode_view_rng(self.args.seed, self.split, self.demo_indices[demo_idx], cam_idx, epoch_key)
+        noise = draw_episode_view_noise(self.pose_noise, rng)
+        noisy = perturb_c2w(cam_pose, noise['delta_m'], noise['omega_rad'], self.R_world_base)
+        return noisy, (noise['sigma_t_cm'], noise['sigma_r_deg'])
     
     def _get_camera_intrinsics(self):
         cam_name = "agentview"  # assume same intrinsics
@@ -365,11 +411,14 @@ class EpisodicDataset(Dataset):
             end = start + self.args.n
             window = np.arange(start, end, dtype=np.int64)
             chosen = np.random.choice(window, size=self.args.num_side_cam, replace=False)
-            pose_set = [self.camera_poses[i] for i in chosen.tolist()]
+            cam_idx_set = chosen.tolist()
+            pose_set = [self.camera_poses[i] for i in cam_idx_set]
         else:
+            cam_idx_set = [None] * self.args.num_side_cam
             pose_set = [None] * self.args.num_side_cam
 
-        for cam_pose_raw in pose_set:
+        noise_sigmas = []
+        for cam_pose_raw, cam_idx in zip(pose_set, cam_idx_set):
             if not self.args.default_cam:
                 cam_pose = np.array(cam_pose_raw)
                 self._set_camera_pose(cam_pose)
@@ -378,10 +427,13 @@ class EpisodicDataset(Dataset):
             rgb_img = np.flipud(rgb_img).copy()
             rgb_tensor = einops.rearrange(torch.from_numpy(rgb_img).float() / 255.0, 'h w c -> c h w').cuda()
 
+            sigma = (0.0, 0.0)
             if self.use_plucker and not self.args.default_cam:
                 intrinsics = self._get_camera_intrinsics()
                 intrinsics_tensor = torch.from_numpy(intrinsics).unsqueeze(0).float().cuda()
-                cam_to_world_tensor = torch.from_numpy(cam_pose).unsqueeze(0).float().cuda()
+                # RGB above was rendered with the true pose; only the ray map sees the (possibly) noisy one.
+                plucker_pose, sigma = self._plucker_pose(cam_pose, demo_idx, cam_idx)
+                cam_to_world_tensor = torch.from_numpy(plucker_pose).unsqueeze(0).float().cuda()
                 with torch.no_grad():
                     plucker_data = self.plucker_embedder(intrinsics_tensor, cam_to_world_tensor)
                     plucker_tensor = einops.rearrange(plucker_data['plucker'][0], 'h w c -> c h w')
@@ -390,6 +442,7 @@ class EpisodicDataset(Dataset):
                 
             img_chw = torch.cat([rgb_tensor, plucker_tensor], dim=0)
             cam_images.append(self.transforms(img_chw))
+            noise_sigmas.append(sigma)
 
         # Stack per-camera images: [num_cameras, C, H, W]
         image_tensor = torch.stack(cam_images, dim=0)
@@ -428,13 +481,36 @@ class EpisodicDataset(Dataset):
             'qpos': torch.from_numpy(state_normalized).float().cuda(), 
             'actions': torch.from_numpy(actions_normalized).float().cuda(),
             'is_pad': torch.from_numpy(is_pad).cuda(),
-            'cam_extrinsics': cam_extrinsics
+            'cam_extrinsics': cam_extrinsics,
+            # Generating noise scales per camera, [num_cam, 2] = (sigma_t cm, sigma_r deg). Zeros when off.
+            # Not read by the model; B4 will consume it.
+            'pose_noise_sigma': torch.tensor(noise_sigmas, dtype=torch.float32, device='cuda'),
         }
 
     def __del__(self):
         """Close the environment when the dataset is destroyed."""
         if hasattr(self, 'env') and self.env is not None:
             self.env.close()
+
+def pose_noise_config_from_args(args):
+    return PoseNoiseConfig(
+        enabled=bool(getattr(args, 'pose_noise', False)),
+        p_clean=float(getattr(args, 'pose_noise_p_clean', 0.25)),
+        sigma_t_max_cm=float(getattr(args, 'pose_noise_sigma_t_max_cm', 2.0)),
+        sigma_r_max_deg=float(getattr(args, 'pose_noise_sigma_r_max_deg', 5.0)),
+        redraw_per_epoch=bool(getattr(args, 'pose_noise_redraw_per_epoch', True)),
+    )
+
+def _get_robot_base_rotation(env):
+    """base->world rotation of the robot base body. Falls back to identity (with a warning) if not found.
+    The noise is isotropic, so this only fixes which concrete offset a draw produces, not its distribution."""
+    for name in ('robot0_base', 'robot0_link0'):
+        try:
+            return np.array(env.sim.data.get_body_xmat(name), dtype=np.float64).reshape(3, 3)
+        except Exception:
+            continue
+    print("WARNING [pose_noise]: robot base body not found; treating base axes as world axes")
+    return np.eye(3)
 
 # --- Data Loading Function ---
 
@@ -469,7 +545,8 @@ def load_data(args, env, val_split=0.1):
         args,
         camera_poses_file=args.test_poses_file,
         transform="id",  # Use simpler transform for validation
-        env=env
+        env=env,
+        split=SPLIT_VAL,  # pose noise (if on) is fixed per (episode, view) for val: no per-epoch re-draw
     )
     print("Datasets loaded.")
     
