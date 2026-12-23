@@ -24,6 +24,8 @@ Validation uses demos 200-209 and another set of fresh camera poses (never the t
 usage (from the repo root):
   python policy_robosuite/pose_regressor.py train  --dataset_path liftrand_eef_delta.hdf5 --out_dir OUT [options]
   python policy_robosuite/pose_regressor.py report --ckpt OUT/pose_regressor.pt --dataset_path ... --out_dir OUT
+  python policy_robosuite/pose_regressor.py diagnose --ckpt OUT/pose_regressor.pt --dataset_path ... --out_dir OUT/diagnose
+      (are the rendered frames real images, and does the model use them? see "diagnostics" below)
 In rollouts: PoseCorrector(OUT/pose_regressor.pt).estimate([rgb frames], supplied_c2w) -> corrected pose, sigma_hat.
 """
 from __future__ import annotations
@@ -316,6 +318,26 @@ def val_conditions(train_cfg, b4_cfg):
     return conds
 
 
+def _autocast(device, amp):
+    """fp16 autocast on CUDA; on CPU (tests) a bf16 context, which older torch accepts even when disabled."""
+    import torch
+    return torch.autocast(device, dtype=torch.float16 if device == "cuda" else torch.bfloat16, enabled=bool(amp))
+
+
+def _supplied_poses(val, name, spec, R_wb):
+    """One error per validation group for condition `name` (seeded by its name, so every evaluation of the same
+    condition uses the same errors). Returns per-frame delta_cm, omega_deg, supplied poses, and per-group sigmas."""
+    groups = val["group"]
+    n_groups = groups.max() + 1
+    rng = np.random.default_rng([VAL_NOISE_SEED, zlib.crc32(name.encode())])
+    gnoise = [draw_noise(rng, spec[1]) if spec[0] == "dist" else fixed_noise(rng, spec[1], spec[2])
+              for _ in range(n_groups)]
+    delta = np.stack([gnoise[g][0] for g in groups]); omega = np.stack([gnoise[g][1] for g in groups])
+    sig = np.array([[gnoise[g][2], gnoise[g][3]] for g in range(n_groups)])
+    sup = np.stack([noisy_pose(c, d, o, R_wb) for c, d, o in zip(val["c2w"], delta, omega)])
+    return delta, omega, sup, sig
+
+
 def _predict(model, raymaps, imgs, c2w_supplied, batch, device, amp):
     import torch
     mags, offs = [], []
@@ -323,7 +345,7 @@ def _predict(model, raymaps, imgs, c2w_supplied, batch, device, amp):
     with torch.no_grad():
         for s in range(0, len(imgs), batch):
             rgb = torch.from_numpy(imgs[s:s + batch]).to(device).permute(0, 3, 1, 2).float() / 255
-            with torch.autocast(device, dtype=torch.float16, enabled=amp):
+            with _autocast(device, amp):
                 out = model(rgb, raymaps(c2w_supplied[s:s + batch]))
             mags.append(out["mag"].float().cpu().numpy())
             offs.append(out["off"].float().cpu().numpy())
@@ -348,12 +370,7 @@ def evaluate(model, val, conds, raymaps, R_wb, K, baseline_median, batch=64, dev
     n_groups = groups.max() + 1
     rows, raw = [], {}
     for name, spec in conds:
-        rng = np.random.default_rng([VAL_NOISE_SEED, zlib.crc32(name.encode())])   # same errors in quick/full eval
-        gnoise = [draw_noise(rng, spec[1]) if spec[0] == "dist" else fixed_noise(rng, spec[1], spec[2])
-                  for _ in range(n_groups)]
-        delta = np.stack([gnoise[g][0] for g in groups]); omega = np.stack([gnoise[g][1] for g in groups])
-        sig = np.array([[gnoise[g][2], gnoise[g][3]] for g in range(n_groups)])
-        sup = np.stack([noisy_pose(c, d, o, R_wb) for c, d, o in zip(val["c2w"], delta, omega)])
+        _, _, sup, sig = _supplied_poses(val, name, spec, R_wb)     # same errors in quick/full eval
         mag, off = _predict(model, raymaps, val["imgs"], sup, batch, device, amp)
         # group-averaged predictions (camera and error are fixed within a group, like within an episode)
         cnt = np.bincount(groups)[:, None]
@@ -464,7 +481,8 @@ def train(a):
     warm = max(1, min(500, a.steps // 10))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, a.steps - warm))))
-    scaler = torch.amp.GradScaler(device, enabled=bool(a.amp))
+    scaler = (torch.amp.GradScaler(device, enabled=bool(a.amp)) if hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=bool(a.amp)))          # torch < 2.3
     pts = torch.as_tensor(SCENE_POINTS, device=device)
     Rwb = torch.as_tensor(R_wb, dtype=torch.float32, device=device)
     f = float(K[0, 0])
@@ -501,7 +519,7 @@ def train(a):
         tgt_mag = torch.as_tensor(e_true, dtype=torch.float32, device=device)
         tgt_off = torch.as_tensor(np.concatenate([delta, omega], 1), dtype=torch.float32, device=device)
 
-        with torch.autocast(device, dtype=torch.float16, enabled=bool(a.amp)):
+        with _autocast(device, a.amp):
             out = model(rgb, ray)
         mag, off = out["mag"].float(), out["off"].float()
         l_mag = F.smooth_l1_loss(mag, tgt_mag, beta=0.5)
@@ -574,6 +592,214 @@ def report(model, meta, val, raymaps, out_dir, batch=64, amp=False, device="cuda
     return rows, scales
 
 
+# ============================================================================ diagnostics
+# Two questions about a trained model: (1) are the rendered frames real images, and (2) does the model use them?
+# (2) is answered by feeding the same supplied poses with the true frames, with frames from ANOTHER camera
+# ("shuffled": real images that do not match the pose), and with black frames. A model that compares the image
+# with the ray map must change its prediction when the image changes; one that only learned a prior over camera
+# poses (from the ray map alone) gives the same answer in all three. The black-frame numbers are also the
+# "pose-only" reference to report next to the real result.
+ABLATION_CONDS = ("rot_2deg", "rot_5deg", "rot_10deg", "trans_2cm", "trans_5cm", "trans_10cm", "train_dist", "b4_dist")
+BLANK_STD = 2.0          # per-image pixel std (0-255) below which a frame counts as blank
+
+
+def image_stats(imgs, groups):
+    """Is the frame cache made of real, distinct images? Pixel values 0-255."""
+    import hashlib
+    n_groups = groups.max() + 1
+    first = np.searchsorted(groups, np.arange(n_groups))
+    cnt = np.bincount(groups)
+    std = np.array([imgs[i].astype(np.float32).std() for i in range(len(imgs))])
+    mean = np.array([imgs[i].astype(np.float32).mean() for i in range(len(imgs))])
+    unique = len({hashlib.md5(imgs[i].tobytes()).hexdigest() for i in range(len(imgs))})
+    absdiff = lambda i, j: float(np.abs(imgs[i].astype(np.int16) - imgs[j].astype(np.int16)).mean())
+    within = [absdiff(first[g], first[g] + 1) for g in range(n_groups) if cnt[g] > 1]          # same camera, other time
+    between = [absdiff(first[g], first[(g + 1) % n_groups]) for g in range(n_groups) if n_groups > 1]  # other camera
+    return {"frames": int(len(imgs)), "mean_brightness": round(float(mean.mean()), 2),
+            "median_pixel_std": round(float(np.median(std)), 2), "frac_blank": round(float((std < BLANK_STD).mean()), 4),
+            "frac_unique": round(unique / len(imgs), 4),
+            "within_group_absdiff": round(float(np.mean(within)), 3) if within else None,
+            "between_group_absdiff": round(float(np.mean(between)), 3) if between else None}
+
+
+def shuffled_index(groups, shift=None):
+    """Frame indices that give every frame an image from another group (another camera), same position in group."""
+    n_groups = groups.max() + 1
+    shift = max(1, n_groups // 2) if shift is None else shift
+    first = np.searchsorted(groups, np.arange(n_groups))
+    cnt = np.bincount(groups)
+    pos = np.arange(len(groups)) - first[groups]
+    g2 = (groups + shift) % n_groups
+    return first[g2] + np.minimum(pos, cnt[g2] - 1)
+
+
+def output_sensitivity(model, raymaps, val, sup, variants, batch, device, amp):
+    """How much the outputs move when only the image changes, relative to how much they vary across samples.
+    ~0: the image is ignored. Also: spread of the offset output across the frames of one group (real images)."""
+    ref_mag, ref_off = _predict(model, raymaps, val["imgs"], sup, batch, device, amp)
+    spread_off = max(float(np.abs(ref_off - ref_off.mean(0)).mean()), 1e-9)
+    spread_mag = max(float(np.abs(ref_mag - ref_mag.mean(0)).mean()), 1e-9)
+    out = {}
+    for name, imgs in variants.items():
+        m, o = _predict(model, raymaps, imgs, sup, batch, device, amp)
+        out[name] = {"off_change_rel": round(float(np.abs(o - ref_off).mean()) / spread_off, 4),
+                     "mag_change_rel": round(float(np.abs(m - ref_mag).mean()) / spread_mag, 4)}
+    g = val["group"]
+    cnt = np.bincount(g)[:, None]
+    g_mean = (np.stack([np.bincount(g, ref_off[:, j]) for j in range(ref_off.shape[1])], 1) / cnt)[g]
+    within = round(float(np.abs(ref_off - g_mean).mean()) / spread_off, 4)
+    return out, within
+
+
+def render_probe(env, dataset_path, n=30, seed=0):
+    """Renderer in use and time per frame, measured in THIS process (the one that builds the cache)."""
+    import h5py
+    rng = np.random.default_rng(seed)
+    with h5py.File(dataset_path, "r") as f:
+        states = f["data/demo_0/states"][()]
+    render(env, states[0], sample_camera_pose(rng))            # warm-up; makes the GL context current
+    try:
+        from OpenGL import GL
+        who = (f"{(GL.glGetString(GL.GL_VENDOR) or b'?').decode()} / "
+               f"{(GL.glGetString(GL.GL_RENDERER) or b'?').decode()}")
+    except Exception as e:                                      # noqa: BLE001 (diagnostic only)
+        who = f"unknown ({e.__class__.__name__}: {e})"
+    t = time.perf_counter()
+    imgs = np.stack([render(env, states[rng.integers(len(states))], sample_camera_pose(rng)) for _ in range(n)])
+    return {"renderer": who, "ms_per_frame": round(1000 * (time.perf_counter() - t) / n, 2), "frames": n}, imgs
+
+
+def save_grid(imgs, path, cols=6, scale=2):
+    """Save frames as one PNG (every `scale`-th pixel), row by row."""
+    from PIL import Image
+    small = imgs[:, ::scale, ::scale]
+    rows = math.ceil(len(small) / cols)
+    h, w = small.shape[1:3]
+    grid = np.full((rows * h, cols * w, 3), 255, dtype=np.uint8)
+    for i, im in enumerate(small):
+        r, c = divmod(i, cols)
+        grid[r * h:(r + 1) * h, c * w:(c + 1) * w] = im
+    Image.fromarray(grid).save(path)
+    return path
+
+
+def render_verdict(stats):
+    issues = []
+    if stats["frac_blank"] > 0.2:
+        issues.append(f"{stats['frac_blank']:.0%} of frames are blank (pixel std < {BLANK_STD})")
+    if stats["frac_unique"] < 0.95:
+        issues.append(f"only {stats['frac_unique']:.0%} of frames are distinct")
+    if stats["between_group_absdiff"] is not None and stats["between_group_absdiff"] < 1.0:
+        issues.append("frames from different cameras are nearly identical")
+    return ("PROBLEM: " + "; ".join(issues)) if issues else "OK: frames are distinct, non-blank images"
+
+
+def image_use_verdict(change_rel):
+    if change_rel < 0.05:
+        return "IGNORES THE IMAGE: a frame from another camera barely changes the prediction"
+    if change_rel < 0.25:
+        return "uses the image only weakly"
+    return "uses the image"
+
+
+def diagnose(a):
+    import torch
+    device = "cuda" if torch.cuda.is_available() else "cpu"    # before the renderer, in the same order as train()
+    amp = int(bool(a.amp) and device == "cuda")
+    os.makedirs(a.out_dir, exist_ok=True)
+    meta = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+    model = build_model(meta["fusion"], pretrained=False).to(device).eval()
+    model.load_state_dict(meta["model"])
+    R_wb, K = np.asarray(meta["R_wb"]), np.asarray(meta["K"])
+
+    env = make_env(a.dataset_path)
+    probe, probe_imgs = render_probe(env, a.dataset_path)
+    val = build_cache(env, a.dataset_path, os.path.join(a.cache_dir, f"val_{a.val_groups}x3"), VAL_DEMOS,
+                      a.val_groups, 3, CAM_SEED_VAL, "val")
+    env.close()
+    stats = image_stats(val["imgs"], val["group"])
+    probe_stats = image_stats(probe_imgs, np.arange(len(probe_imgs)))
+    grid = save_grid(val["imgs"][:24], os.path.join(a.out_dir, "diagnose_frames.png"))
+    train_stats = None
+    if a.train_cache and os.path.exists(a.train_cache):      # the frames the model was actually trained on
+        tc = np.load(a.train_cache, mmap_mode="r")
+        n = min(len(tc), 600) // 2 * 2                         # 2 timesteps per camera in the training cache
+        train_stats = image_stats(tc[:n], np.arange(n) // 2)
+        save_grid(np.asarray(tc[:24]), os.path.join(a.out_dir, "diagnose_train_frames.png"))
+
+    print(f"\n=== 1. Rendering ===\nrenderer: {probe['renderer']} | {probe['ms_per_frame']} ms per frame "
+          f"(this process, {probe['frames']} fresh frames)")
+    print(f"validation cache: {stats}")
+    print(f"fresh probe frames: {probe_stats}")
+    print(f"frames saved: {grid} (rows = 2 episodes x 3 timesteps; open it and check the scene is visible)")
+    rv = render_verdict(stats)
+    print("verdict:", rv)
+    if train_stats is not None:
+        print(f"training cache {a.train_cache} (first {train_stats['frames']} frames): {train_stats}")
+        rv_train = render_verdict(train_stats)
+        print("training-cache verdict:", rv_train)
+        rv = rv if rv_train.startswith("OK") else f"{rv} | TRAINING CACHE {rv_train}"
+    elif a.train_cache:
+        print(f"training cache {a.train_cache} not found (it only exists in the session that trained)")
+
+    # image ablation: identical supplied poses, three image sets
+    train_cfg, b4_cfg = PoseNoiseConfig(**meta["train_noise"]), PoseNoiseConfig(**meta["b4_noise"])
+    conds = [c for c in val_conditions(train_cfg, b4_cfg) if c[0] in ABLATION_CONDS]
+    imgsets = {"real": val["imgs"], "shuffled": val["imgs"][shuffled_index(val["group"])],
+               "black": np.zeros_like(val["imgs"])}
+    base_med = np.asarray(meta["training_median"])
+    raymaps = RayMaps(K, device)
+    by_mode = {}
+    for mode, imgs in imgsets.items():
+        rows, _ = evaluate(model, dict(val, imgs=imgs), conds, raymaps, R_wb, K, base_med, a.batch, device, amp)
+        by_mode[mode] = {r["condition"]: r for r in rows}
+    spec = dict(conds)["train_dist"]
+    _, _, sup, _ = _supplied_poses(val, "train_dist", spec, R_wb)
+    sens, within = output_sensitivity(model, raymaps, val, sup,
+                                      {"shuffled": imgsets["shuffled"], "black": imgsets["black"]}, a.batch, device, amp)
+
+    print("\n=== 2. Does the model use the image? (same supplied poses; only the image differs) ===")
+    print("Pose error after correction (median, 3-frame average). 'before' = no correction.")
+    print(f"{'condition':11} | {'rot before':>10} {'real':>6} {'shuffled':>8} {'black':>6} | "
+          f"{'trans before':>12} {'real':>6} {'shuffled':>8} {'black':>6}")
+    table = []
+    for name, _ in conds:
+        r = {m: by_mode[m][name] for m in imgsets}
+        print(f"{name:11} | {r['real']['rot_before_median']:9.2f}° {r['real']['rot_after_avg_median']:5.2f}° "
+              f"{r['shuffled']['rot_after_avg_median']:7.2f}° {r['black']['rot_after_avg_median']:5.2f}° | "
+              f"{r['real']['trans_before_median']:9.2f} cm {r['real']['trans_after_avg_median']:6.2f} "
+              f"{r['shuffled']['trans_after_avg_median']:8.2f} {r['black']['trans_after_avg_median']:6.2f}")
+        for m in imgsets:
+            table.append({"condition": name, "images": m, **{k: by_mode[m][name][k] for k in (
+                "rot_before_median", "rot_after_avg_median", "trans_before_median", "trans_after_avg_median",
+                "px_before_median", "px_after_avg_median", "mag_mae_t_cm", "mag_mae_r_deg",
+                "median_pred_mae_t_cm", "median_pred_mae_r_deg")}})
+    print("\nMagnitude head (RQ4), mean |ê - e| on train_dist / b4_dist: real | shuffled | black | median-pred")
+    for name in ("train_dist", "b4_dist"):
+        r = {m: by_mode[m][name] for m in imgsets}
+        print(f"  {name:10} rot  {r['real']['mag_mae_r_deg']:5.2f}° | {r['shuffled']['mag_mae_r_deg']:5.2f}° | "
+              f"{r['black']['mag_mae_r_deg']:5.2f}° | {r['real']['median_pred_mae_r_deg']:5.2f}°")
+        print(f"  {name:10} trans {r['real']['mag_mae_t_cm']:5.2f}cm | {r['shuffled']['mag_mae_t_cm']:5.2f}cm | "
+              f"{r['black']['mag_mae_t_cm']:5.2f}cm | {r['real']['median_pred_mae_t_cm']:5.2f}cm")
+    print(f"\nOutput change when only the image changes (train_dist; 0 = ignores the image, ~1 = as large as the "
+          f"normal variation between samples):\n  offset head: shuffled {sens['shuffled']['off_change_rel']:.3f}, "
+          f"black {sens['black']['off_change_rel']:.3f} | magnitude head: shuffled {sens['shuffled']['mag_change_rel']:.3f}, "
+          f"black {sens['black']['mag_change_rel']:.3f}\n  spread across the 3 frames of one episode: {within:.3f}")
+    uv = image_use_verdict(sens["shuffled"]["off_change_rel"])
+    print("verdict:", uv)
+
+    with open(os.path.join(a.out_dir, "diagnose_ablation.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(table[0]))
+        w.writeheader(); w.writerows(table)
+    result = {"ckpt": a.ckpt, "fusion": meta["fusion"], "device": device, "render_probe": probe,
+              "cache_stats": stats, "probe_stats": probe_stats, "train_cache_stats": train_stats, "render_verdict": rv,
+              "sensitivity_train_dist": sens, "within_episode_spread": within, "image_use_verdict": uv}
+    json.dump(result, open(os.path.join(a.out_dir, "diagnose.json"), "w"), indent=2)
+    print("\nsaved:", os.path.join(a.out_dir, "diagnose.json"), "| diagnose_ablation.csv | diagnose_frames.png",
+          flush=True)
+    return result
+
+
 # ============================================================================ use in rollouts
 class PoseCorrector:
     """Load pose_regressor.pt; estimate the supplied pose's error from a few frames of one episode.
@@ -644,9 +870,20 @@ def main():
     r.add_argument("--out_dir", required=True)
     r.add_argument("--cache_dir", default="/tmp/pose_regressor_cache")
     r.add_argument("--val_groups", type=int, default=300)
+    d = sub.add_parser("diagnose", help="are the rendered frames real, and does a trained model use the image?")
+    d.add_argument("--ckpt", required=True, help="pose_regressor.pt")
+    d.add_argument("--dataset_path", required=True)
+    d.add_argument("--out_dir", required=True)
+    d.add_argument("--cache_dir", default="/tmp/pose_regressor_diag_cache")
+    d.add_argument("--val_groups", type=int, default=300)
+    d.add_argument("--batch", type=int, default=64)
+    d.add_argument("--amp", type=int, default=1)
+    d.add_argument("--train_cache", default=None, help="optional train_<N>_imgs.npy from the training run to check too")
     a = ap.parse_args()
     if a.cmd == "train":
         train(a)
+    elif a.cmd == "diagnose":
+        diagnose(a)
     else:
         import torch
         meta = torch.load(a.ckpt, map_location="cpu", weights_only=False)

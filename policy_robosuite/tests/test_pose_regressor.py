@@ -180,3 +180,94 @@ def test_train_loop_smoke_with_fake_simulator(tmp_path, monkeypatch):
 def argparse_ns(d):
     import argparse
     return argparse.Namespace(**d)
+
+
+# ---------------------------------------------------------------------------- diagnostics
+def test_image_stats_flags_blank_and_duplicate_frames():
+    rng = np.random.default_rng(0)
+    groups = np.repeat(np.arange(4), 3)
+    real = rng.integers(0, 255, (12, 32, 32, 3), dtype=np.uint8)
+    s = pr.image_stats(real, groups)
+    assert s["frac_blank"] == 0 and s["frac_unique"] == 1 and s["between_group_absdiff"] > 10
+    assert pr.render_verdict(s).startswith("OK")
+    blank = np.full_like(real, 128)
+    s = pr.image_stats(blank, groups)
+    assert s["frac_blank"] == 1 and s["frac_unique"] < 0.1 and s["between_group_absdiff"] == 0
+    assert pr.render_verdict(s).startswith("PROBLEM")
+
+
+def test_shuffled_index_takes_images_from_another_group():
+    groups = np.repeat(np.arange(5), 3)
+    idx = pr.shuffled_index(groups)
+    assert sorted(idx) == list(range(15))                      # a permutation of the frames
+    assert np.all(groups[idx] != groups)                       # every frame gets another camera's image
+    assert np.all(idx - np.searchsorted(groups, groups[idx]) == np.arange(15) % 3)   # same timestep slot
+
+
+class _RayOnly(torch.nn.Module):
+    """Stub regressor that ignores the image (what a pose-prior shortcut looks like)."""
+    def __init__(self, use_image=False):
+        super().__init__()
+        self.use_image = use_image
+
+    def forward(self, rgb, ray):
+        h = ray.mean((2, 3))                                    # [B, 6], depends on the supplied pose only
+        if self.use_image:
+            h = h + rgb.mean((2, 3)).repeat(1, 2) * 10
+        return {"mag": h[:, :2].abs(), "off": h}
+
+
+@pytest.mark.parametrize("use_image", [False, True])
+def test_output_sensitivity_separates_image_use(use_image):
+    K = np.array([[F, 0, 128], [0, F, 128], [0, 0, 1]], dtype=np.float32)
+    P = _poses(6)
+    groups = np.repeat(np.arange(6), 3)
+    imgs = np.broadcast_to((np.arange(18) * 14).astype(np.uint8)[:, None, None, None], (18, 256, 256, 3)).copy()
+    val = {"imgs": imgs, "c2w": np.repeat(P, 3, 0), "group": groups}     # every frame a different brightness
+    _, _, sup, _ = pr._supplied_poses(val, "rot_5deg", ("fixed", "rot", 5.0), R_WB)
+    sens, within = pr.output_sensitivity(_RayOnly(use_image), pr.RayMaps(K, "cpu"), val, sup,
+                                         {"shuffled": imgs[pr.shuffled_index(groups)]}, 6, "cpu", False)
+    if use_image:
+        assert sens["shuffled"]["off_change_rel"] > 0.25 and within > 0
+        assert pr.image_use_verdict(sens["shuffled"]["off_change_rel"]) == "uses the image"
+    else:
+        assert sens["shuffled"]["off_change_rel"] < 1e-6 and within < 1e-6
+        assert pr.image_use_verdict(sens["shuffled"]["off_change_rel"]).startswith("IGNORES")
+
+
+def test_diagnose_end_to_end_with_fake_simulator(tmp_path, monkeypatch):
+    K = np.array([[F, 0, 128], [0, F, 128], [0, 0, 1]], dtype=np.float32)
+
+    class FakeEnv:
+        def close(self):
+            pass
+
+    def fake_cache(env, dataset_path, path, demos, n_groups, fpg, cam_seed, what):
+        rng = np.random.default_rng(cam_seed)
+        P = np.stack([pr.sample_camera_pose(rng) for _ in range(n_groups)])
+        n = n_groups * fpg
+        return {"imgs": rng.integers(0, 255, (n, 256, 256, 3), dtype=np.uint8), "c2w": np.repeat(P, fpg, 0),
+                "group": np.repeat(np.arange(n_groups), fpg)}
+
+    monkeypatch.setattr(pr, "make_env", lambda path: FakeEnv())
+    monkeypatch.setattr(pr, "build_cache", fake_cache)
+    monkeypatch.setattr(pr, "render_probe", lambda env, path: (
+        {"renderer": "fake", "ms_per_frame": 1.0, "frames": 4},
+        np.random.default_rng(1).integers(0, 255, (4, 256, 256, 3), dtype=np.uint8)))
+    model = pr.build_model("late", pretrained=False)
+    meta = {"model": model.state_dict(), "fusion": "late", "R_wb": R_WB, "K": K,
+            "train_noise": pr.noise_cfg("loguniform", 10, 10, 0.2, 0.1).to_dict(),
+            "b4_noise": pr.noise_cfg("uniform", 5, 5, 0.25, 0.1).to_dict(), "training_median": [1.0, 1.0]}
+    torch.save(meta, tmp_path / "pose_regressor.pt")
+    train_cache = tmp_path / "train_8_imgs.npy"
+    np.save(train_cache, np.random.default_rng(2).integers(0, 255, (8, 256, 256, 3), dtype=np.uint8))
+    args = argparse_ns(dict(ckpt=str(tmp_path / "pose_regressor.pt"), dataset_path="x.hdf5",
+                            out_dir=str(tmp_path / "diag"), cache_dir=str(tmp_path), val_groups=4, batch=6, amp=1,
+                            train_cache=str(train_cache)))
+    res = pr.diagnose(args)
+    for f in ("diagnose.json", "diagnose_ablation.csv", "diagnose_frames.png", "diagnose_train_frames.png"):
+        assert (tmp_path / "diag" / f).exists(), f
+    assert res["render_verdict"].startswith("OK") and res["train_cache_stats"]["frames"] == 8
+    assert set(res["sensitivity_train_dist"]) == {"shuffled", "black"}
+    rows = list(__import__("csv").DictReader(open(tmp_path / "diag" / "diagnose_ablation.csv")))
+    assert len(rows) == 3 * len(pr.ABLATION_CONDS) and {r["images"] for r in rows} == {"real", "shuffled", "black"}
