@@ -59,6 +59,23 @@ python policy_robosuite/train.py --name b3_seed_<S> --seed <S> --dataset_dir /co
 Relaunch the identical command after each session ends; it resumes from the newest `epoch_*.pth`.
 `gpu_sessions.jsonl` in the checkpoint folder records GPU and precision per session.
 
+## B3 results so far and the small-noise retrain
+
+| Run | Noise (max per-axis sigma) | Result |
+|---|---|---|
+| `b3_seed_{0,1,2}` (pilot notebook, `campose/checkpoints/`) | 2 cm / 5°, p_clean 0.25, 10k epochs, bf16 | not noise-tested |
+| `B3_seed_0` (team notebook, `campose/team_setup/`) | 5 cm / 5°, p_clean 0.25, 20k epochs, fp32 | ~36% under **every** noise level (B2: 58% clean, B1: 28%) |
+
+The flat ~36% means B3 barely uses the ray map. Per-axis sigma up to 5° gives actual rotation errors around 4° on
+average (up to ~13°). B2's own curve shows the map is already badly degraded at 2°, so about 70% of the training maps
+were misleading. Retrain with realistic calibration error:
+
+- **Train:** [colab/b3_small_noise_train.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_small_noise_train.ipynb).
+  Preset `B3s15` = 1.5 cm / 1.5°, p_clean 0.5. `B3s10` = 1 cm / 1° (second account). Everything else is as for B3.
+- **Evaluate:** [colab/b3_noise_eval.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_noise_eval.ipynb).
+  The team's noise test plus `wrong_cam` (the ray map comes from test camera k+50) and `zero_map` (an all-zero ray map).
+  If a variant's `wrong_cam` score equals its clean score, it ignores the pose.
+
 ## Decisions (recorded)
 
 - **Noise re-drawn every epoch** (`--pose_noise_redraw_per_epoch 1`), fixed within an (episode, view).
