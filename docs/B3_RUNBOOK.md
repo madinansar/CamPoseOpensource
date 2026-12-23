@@ -74,7 +74,8 @@ were misleading. Retrain with realistic calibration error:
   Default preset `B3log`: sigma log-uniform on [0.1, 5] cm / deg, p_clean 0.3 (`--pose_noise_sigma_dist loguniform`);
   ~64% of samples clean or small, ~17% strongly wrong (uniform 0-5 gave 43%). `B3s15` / `B3s20` = small range only.
   Everything else is as for B3. B4 must use the same distribution for a fair B3 vs B4 comparison.
-- **Early check (before the full 9.5 h):** once `B3log` reaches epoch 3000, run [colab/map_reliance_check.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/map_reliance_check.ipynb)
+- **Early check (before the full 9.5 h):** the training notebook runs it by itself at epoch 3000 (background, ~10 min,
+  verdict printed in the last cell). To rerun it separately: [colab/map_reliance_check.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/map_reliance_check.ipynb)
   (`policy_robosuite/tools/map_reliance.py`). It compares how much the action error rises with a wrong ray-map pose
   for `B3log` vs the old uniform B3 at the same epoch. Clearly larger rises = `B3log` uses the map: keep training.
 - **Evaluate:** [colab/b3_noise_eval.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_noise_eval.ipynb).
