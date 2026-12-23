@@ -87,6 +87,11 @@ def build_probe_dataset(args, norm_stats, env):
             _, kind, size = self.condition
             return condition_pose(kind, size, cam_pose, cam_idx, self.camera_poses, z_t, z_r, self.R_world_base), (0.0, 0.0)
 
+        def __del__(self):
+            # EpisodicDataset.__del__ closes the env. The env is shared by every checkpoint's dataset,
+            # so discarding one dataset must not close it (main() closes it at the end).
+            pass
+
     first = args.num_episodes
     ds = ProbeDataset(list(range(first, first + 10)), norm_stats, args,
                       camera_poses_file="test_cameras.json", transform="id", env=env)
@@ -167,8 +172,14 @@ def main():
                    "increase_pct": round(float(100 * d.mean() / base.mean()), 1)}
             rows.append(row)
             summary[label][name] = row
-        del policy
+        del policy, ds
         torch.cuda.empty_cache()
+        # partial results survive a crash in a later checkpoint
+        with open(os.path.join(a.out_dir, "map_reliance.partial.csv"), "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    env.close()
 
     with open(os.path.join(a.out_dir, "map_reliance.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
