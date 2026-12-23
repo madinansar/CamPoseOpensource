@@ -17,7 +17,8 @@ Compare checkpoints at the SAME epoch (e.g. B3 uniform vs B3log, both at 3000).
 usage:
   python policy_robosuite/tools/map_reliance.py --weights A.pt B.pt --dataset_path liftrand_eef_delta.hdf5 \\
       --out_dir results/ [--passes 30] [--labels B3_uniform B3log]
-Weights are the training notebook's snapshot files ({variant}_seed_0_epoch_XXXXX.pt).
+Weights: snapshot files ({variant}_seed_0_epoch_XXXXX.pt) or training checkpoints (epoch_N.pth,
+with config.json and dataset_stats.json in the same folder).
 Outputs: map_reliance.csv (one row per checkpoint and condition), map_reliance.json, printed table.
 """
 import argparse
@@ -147,6 +148,11 @@ def main():
     rows, summary = [], {}
     for label, wpath in zip(labels, a.weights):
         ck = torch.load(wpath, map_location="cpu", weights_only=False)
+        if "config" not in ck:
+            # a training checkpoint (epoch_N.pth): config and stats sit next to it
+            d = os.path.dirname(os.path.abspath(wpath))
+            ck["config"] = json.load(open(os.path.join(d, "config.json")))
+            ck["dataset_stats"] = json.load(open(os.path.join(d, "dataset_stats.json")))
         args = argparse.Namespace(**ck["config"])
         args.dataset_path = a.dataset_path
         args.camera_poses_dir = os.path.join(POLICY_DIR, "camera_poses")

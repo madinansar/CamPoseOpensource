@@ -87,6 +87,11 @@ def main(args, ckpt=None):
     
     epoch = 0
     resumed_at = None
+    if ckpt is None and getattr(args, 'init_from', None):
+        # Fine-tuning: start a NEW run (epoch 0, fresh optimizer) from another run's model weights.
+        init = torch.load(args.init_from, map_location='cpu', weights_only=False)
+        policy.load_state_dict(init['model_state_dict'])
+        print(f"Initialized model weights from {args.init_from} (its epoch {init.get('epoch')}); starting at epoch 0")
     if ckpt is not None:
         policy.load_state_dict(ckpt['model_state_dict'])
         if 'optimizer_state_dict' in ckpt:
@@ -240,6 +245,7 @@ if __name__ == '__main__':
     parser.add_argument('--num_epochs', default=30_001, type=int, help='num_epochs')
     parser.add_argument('--eval_start_epoch', type=int, default=20_000, help='start evaluating 50 at this epoch')
     parser.add_argument('--lr', type=float, default=2e-5, help='lr')
+    parser.add_argument('--init_from', type=str, default=None, help='new runs only: load model weights from this .pt/.pth (fine-tuning); ignored when resuming')
     parser.add_argument('--save_every', type=int, default=1000, help='save checkpoint every N epochs')
     parser.add_argument('--time_limit_hours', type=float, default=7.5, help='exit at the first checkpoint after this many hours (resume by relaunching)')
     parser.add_argument('--use_fp16', default=True, type=str2bool, help='use mixed precision bf16 training (auto-off on GPUs without native bf16, e.g. T4)')
