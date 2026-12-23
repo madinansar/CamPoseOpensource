@@ -82,6 +82,20 @@ were misleading. Retrain with realistic calibration error:
   The team's noise test plus `wrong_cam` (the ray map comes from test camera k+50) and `zero_map` (an all-zero ray map).
   If a variant's `wrong_cam` score equals its clean score, it ignores the pose.
 
+## Pose-error regressor (RQ4) + pose correction (extension)
+
+- **Code:** `policy_robosuite/pose_regressor.py` (tests: `policy_robosuite/tests/test_pose_regressor.py`).
+  Input = RGB from the true camera + ray map from the supplied (noisy) pose. Two heads: magnitude ê_t, ê_r
+  (proposal; σ̂ = a·ê for B4-estimated) and offset δ̂, ω̂ (extension; corrected pose for B2).
+- **Run on Kaggle:** `kaggle/pose_regressor_train.ipynb` (GPU T4, Internet on, Save & Run All; ~2-3 h).
+  Output: `regressor_<fusion>/pose_regressor.pt` + `regressor_report.csv/.json`.
+- **Data:** demos 0-199 rendered once from fresh cameras of the train-camera distribution; a new error per sample
+  per step. Validation: demos 200-209, other fresh cameras (not the rollout test cameras), 3 frames per episode.
+- **Team decision still open:** training-noise range. Default log-uniform 0.1-10 cm / deg, p_clean 0.2 (covers
+  the eval up to 10). The B4 scale a_j is fitted on errors from B4's own rule (uniform 0-5, p_clean 0.25).
+- **Rollouts:** `PoseCorrector(path).estimate(frames, supplied_c2w)` gives the corrected pose and σ̂;
+  not yet wired into the noise eval.
+
 ## Decisions (recorded)
 
 - **Noise re-drawn every epoch** (`--pose_noise_redraw_per_epoch 1`), fixed within an (episode, view).
