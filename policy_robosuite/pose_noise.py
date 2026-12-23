@@ -38,6 +38,8 @@ CM_PER_M = 100.0
 SPLIT_TRAIN = 0
 SPLIT_VAL = 1
 
+SIGMA_DISTS = ("uniform", "loguniform")
+
 
 @dataclass(frozen=True)
 class PoseNoiseConfig:
@@ -48,6 +50,19 @@ class PoseNoiseConfig:
     # True: re-draw (scales and offset) every epoch, still one draw per
     # (episode, view) within that epoch. False: one draw for the whole run.
     redraw_per_epoch: bool = True
+    # How the per-episode scale sigma is drawn on the noisy episodes:
+    #   "uniform":    sigma ~ U[0, max]                     (proposal / first B3 and B4 runs)
+    #   "loguniform": log sigma ~ U[log sigma_min, log max] (many small errors, a thin tail up to max)
+    sigma_dist: str = "uniform"
+    # Lower end of the log-uniform range, in the scale's own unit (cm for sigma_t, deg for sigma_r).
+    sigma_log_min: float = 0.1
+
+    def __post_init__(self):
+        if self.sigma_dist not in SIGMA_DISTS:
+            raise ValueError(f"sigma_dist must be one of {SIGMA_DISTS}, got {self.sigma_dist!r}")
+        if self.sigma_dist == "loguniform" and not (
+                0 < self.sigma_log_min < min(self.sigma_t_max_cm, self.sigma_r_max_deg)):
+            raise ValueError("loguniform needs 0 < sigma_log_min < both maxima")
 
     def to_dict(self):
         return asdict(self)
@@ -55,16 +70,30 @@ class PoseNoiseConfig:
 
 # --- sampling ---------------------------------------------------------------
 
-def sample_noise_scales(rng, p_clean=0.25, sigma_t_max_cm=2.0, sigma_r_max_deg=5.0):
+def _log_uniform(u, lo, hi):
+    """Map u in [0, 1) to a log-uniform value in [lo, hi)."""
+    return float(np.exp(np.log(lo) + u * (np.log(hi) - np.log(lo))))
+
+
+def sample_noise_scales(rng, p_clean=0.25, sigma_t_max_cm=2.0, sigma_r_max_deg=5.0,
+                        sigma_dist="uniform", sigma_log_min=0.1):
     """Per-episode generating scales (sigma_t in cm, sigma_r in degrees).
 
-    With probability p_clean the episode is clean (0, 0). Otherwise
-    sigma_t ~ U[0, sigma_t_max_cm] and sigma_r ~ U[0, sigma_r_max_deg],
-    independently. All three draws are always consumed.
+    With probability p_clean the episode is clean (0, 0). Otherwise, independently:
+      uniform:    sigma_t ~ U[0, sigma_t_max_cm],  sigma_r ~ U[0, sigma_r_max_deg]
+      loguniform: log sigma ~ U[log sigma_log_min, log max] for each scale
+    Exactly three uniform draws are consumed either way, so the offset directions drawn
+    next by sample_offset are the same for both distributions under the same RNG key.
     """
     u_clean = rng.random()
-    sigma_t_cm = rng.uniform(0.0, sigma_t_max_cm)
-    sigma_r_deg = rng.uniform(0.0, sigma_r_max_deg)
+    if sigma_dist == "uniform":
+        sigma_t_cm = rng.uniform(0.0, sigma_t_max_cm)
+        sigma_r_deg = rng.uniform(0.0, sigma_r_max_deg)
+    elif sigma_dist == "loguniform":
+        sigma_t_cm = _log_uniform(rng.random(), sigma_log_min, sigma_t_max_cm)
+        sigma_r_deg = _log_uniform(rng.random(), sigma_log_min, sigma_r_max_deg)
+    else:
+        raise ValueError(f"unknown sigma_dist {sigma_dist!r}")
     if u_clean < p_clean:
         return 0.0, 0.0
     return float(sigma_t_cm), float(sigma_r_deg)
@@ -82,7 +111,7 @@ def sample_offset(rng, sigma_t_cm, sigma_r_deg):
 def draw_episode_view_noise(cfg: PoseNoiseConfig, rng):
     """Scales plus offset for one (episode, view). Returns a dict."""
     sigma_t_cm, sigma_r_deg = sample_noise_scales(
-        rng, cfg.p_clean, cfg.sigma_t_max_cm, cfg.sigma_r_max_deg
+        rng, cfg.p_clean, cfg.sigma_t_max_cm, cfg.sigma_r_max_deg, cfg.sigma_dist, cfg.sigma_log_min
     )
     delta_m, omega_rad = sample_offset(rng, sigma_t_cm, sigma_r_deg)
     return {

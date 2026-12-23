@@ -256,8 +256,11 @@ if __name__ == '__main__':
     # Pose-noise augmentation (B3/B4). Only the pose used for the Plücker ray map is perturbed.
     parser.add_argument('--pose_noise', default=False, type=str2bool, help='perturb the ray-map pose (B3/B4); 0 reproduces B2')
     parser.add_argument('--pose_noise_p_clean', type=float, default=0.25, help='probability an (episode, view) stays clean')
-    parser.add_argument('--pose_noise_sigma_t_max_cm', type=float, default=2.0, help='sigma_t ~ U[0, max] cm')
-    parser.add_argument('--pose_noise_sigma_r_max_deg', type=float, default=5.0, help='sigma_r ~ U[0, max] deg')
+    parser.add_argument('--pose_noise_sigma_t_max_cm', type=float, default=2.0, help='largest sigma_t, cm')
+    parser.add_argument('--pose_noise_sigma_r_max_deg', type=float, default=5.0, help='largest sigma_r, deg')
+    parser.add_argument('--pose_noise_sigma_dist', type=str, default='uniform', choices=['uniform', 'loguniform'],
+                        help='how sigma is drawn on noisy episodes: uniform U[0, max] or log-uniform on [sigma_log_min, max]')
+    parser.add_argument('--pose_noise_sigma_log_min', type=float, default=0.1, help='lower end of the log-uniform range (cm for sigma_t, deg for sigma_r)')
     parser.add_argument('--pose_noise_redraw_per_epoch', default=True, type=str2bool, help='1: re-draw each epoch (fixed within the episode); 0: one draw for the whole run')
 
 

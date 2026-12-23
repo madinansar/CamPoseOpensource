@@ -499,6 +499,8 @@ def pose_noise_config_from_args(args):
         sigma_t_max_cm=float(getattr(args, 'pose_noise_sigma_t_max_cm', 2.0)),
         sigma_r_max_deg=float(getattr(args, 'pose_noise_sigma_r_max_deg', 5.0)),
         redraw_per_epoch=bool(getattr(args, 'pose_noise_redraw_per_epoch', True)),
+        sigma_dist=str(getattr(args, 'pose_noise_sigma_dist', 'uniform')),
+        sigma_log_min=float(getattr(args, 'pose_noise_sigma_log_min', 0.1)),
     )
 
 def _get_robot_base_rotation(env):

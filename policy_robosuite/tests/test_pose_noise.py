@@ -180,3 +180,49 @@ def test_offset_direction_independent_of_scale():
     d1, w1 = sample_offset(r1, 1.0, 2.0)
     d2, w2 = sample_offset(r2, 2.0, 4.0)
     assert np.allclose(d2, 2 * d1) and np.allclose(w2, 2 * w1)
+
+
+# --- log-uniform scale option -------------------------------------------------------
+
+def test_uniform_default_matches_previous_sampler():
+    """The default must reproduce the original sampler draw for draw (old runs stay reproducible)."""
+    r_new, r_old = np.random.default_rng(11), np.random.default_rng(11)
+    for _ in range(2000):
+        new = sample_noise_scales(r_new, 0.25, 2.0, 5.0)
+        u, t, r = r_old.random(), r_old.uniform(0.0, 2.0), r_old.uniform(0.0, 5.0)
+        assert new == ((0.0, 0.0) if u < 0.25 else (t, r))
+
+
+def test_loguniform_scale_sampling():
+    rng = np.random.default_rng(3)
+    draws = np.array([sample_noise_scales(rng, 0.3, 5.0, 5.0, "loguniform", 0.1) for _ in range(40_000)])
+    clean = (draws[:, 0] == 0) & (draws[:, 1] == 0)
+    assert clean.mean() == pytest.approx(0.3, abs=0.012)
+    noisy = draws[~clean]
+    assert noisy.min() >= 0.1 and noisy.max() < 5.0
+    # log sigma is uniform on [log 0.1, log 5]: P(sigma < 1) = log(10) / log(50) ~ 0.589
+    for col in (0, 1):
+        assert (noisy[:, col] < 1.0).mean() == pytest.approx(np.log(10) / np.log(50), abs=0.012)
+        assert np.median(noisy[:, col]) == pytest.approx(np.sqrt(0.1 * 5.0), rel=0.04)
+    assert abs(np.corrcoef(np.log(noisy[:, 0]), np.log(noisy[:, 1]))[0, 1]) < 0.03
+
+
+def test_loguniform_keeps_offset_directions():
+    """Same RNG key -> same clean/noisy decision and same offset directions for both distributions."""
+    for key in range(50):
+        u = draw_episode_view_noise(PoseNoiseConfig(enabled=True, p_clean=0.3, sigma_t_max_cm=5, sigma_r_max_deg=5),
+                                    episode_view_rng(0, SPLIT_TRAIN, key, 0, 1))
+        g = draw_episode_view_noise(PoseNoiseConfig(enabled=True, p_clean=0.3, sigma_t_max_cm=5, sigma_r_max_deg=5,
+                                                    sigma_dist="loguniform"),
+                                    episode_view_rng(0, SPLIT_TRAIN, key, 0, 1))
+        assert (u["sigma_t_cm"] == 0) == (g["sigma_t_cm"] == 0)
+        if g["sigma_t_cm"] > 0:
+            assert np.allclose(u["delta_m"] / u["sigma_t_cm"], g["delta_m"] / g["sigma_t_cm"])
+            assert np.allclose(u["omega_rad"] / u["sigma_r_deg"], g["omega_rad"] / g["sigma_r_deg"])
+
+
+def test_bad_sigma_dist_is_rejected():
+    with pytest.raises(ValueError):
+        PoseNoiseConfig(enabled=True, sigma_dist="gaussian")
+    with pytest.raises(ValueError):
+        PoseNoiseConfig(enabled=True, sigma_dist="loguniform", sigma_log_min=0.0)
