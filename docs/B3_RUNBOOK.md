@@ -71,7 +71,7 @@ average (up to ~13°). B2's own curve shows the map is already badly degraded at
 were misleading. Retrain with realistic calibration error:
 
 - **Train:** [colab/b3_small_noise_train.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_small_noise_train.ipynb).
-  Preset `B3s15` = 1.5 cm / 1.5°, p_clean 0.5. `B3s10` = 1 cm / 1° (second account). Everything else is as for B3.
+  Preset `B3s15` = 1.5 cm / 1.5°, p_clean 0.5. `B3s20` = 2 cm / 2°, p_clean 0.5 (second account; ~5% strongly wrong poses). Everything else is as for B3.
 - **Evaluate:** [colab/b3_noise_eval.ipynb](https://colab.research.google.com/github/madinansar/CamPoseOpensource/blob/b3-pose-noise/colab/b3_noise_eval.ipynb).
   The team's noise test plus `wrong_cam` (the ray map comes from test camera k+50) and `zero_map` (an all-zero ray map).
   If a variant's `wrong_cam` score equals its clean score, it ignores the pose.
