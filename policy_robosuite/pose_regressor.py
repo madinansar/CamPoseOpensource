@@ -258,12 +258,12 @@ def make_env(dataset_path):
     import OpenGL.GL  # noqa: F401  (after suite.make, as in train.py)
     import gc
     gc.collect()          # free the contexts of simulators replaced by reset() now, not in the middle of rendering
-    gl_make_current(env)
+    check_renderer(env)
     return env
 
 
 def gl_make_current(env):
-    """Re-attach this env's GL context to the thread before rendering.
+    """Re-attach this env's GL context to the thread and bind MuJoCo's offscreen buffer before rendering.
 
     robosuite never does this after creating the context, and freeing an old context (a simulator replaced by
     env.reset(), collected later by the garbage collector) calls eglReleaseThread(), which detaches the CURRENT
@@ -272,6 +272,50 @@ def gl_make_current(env):
     ctx = getattr(env.sim, "_render_context_offscreen", None)
     if ctx is not None and hasattr(ctx, "gl_ctx"):
         ctx.gl_ctx.make_current()
+        if hasattr(ctx, "con"):
+            import mujoco
+            mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN, ctx.con)
+
+
+def disable_msaa(env):
+    """Rebuild MuJoCo's offscreen buffer without multisampling.
+
+    On software OpenGL (Mesa llvmpipe, OSMesa: e.g. Kaggle without NVIDIA EGL) the multisampled buffer's resolve
+    step fails silently and every frame comes back blank. Same fix as the team's OSMesa hotfix (offsamples = 0).
+    Only edges lose anti-aliasing; geometry and colours are unchanged.
+    """
+    ctx = env.sim._render_context_offscreen
+    ctx.gl_ctx.make_current()
+    env.sim.model._model.vis.quality.offsamples = 0
+    ctx.con.free()
+    ctx._set_mujoco_context_and_buffers()
+
+
+def renderer_name():
+    try:
+        from OpenGL import GL
+        return f"{(GL.glGetString(GL.GL_VENDOR) or b'?').decode()} / {(GL.glGetString(GL.GL_RENDERER) or b'?').decode()}"
+    except Exception as e:                                      # noqa: BLE001 (diagnostic only)
+        return f"unknown ({e.__class__.__name__})"
+
+
+def check_renderer(env):
+    """Render the reset scene from the default camera; if it is blank, retry without MSAA; stop if still blank."""
+    def frame():
+        gl_make_current(env)
+        return env.sim.render(camera_name="agentview", height=IMG, width=IMG, depth=False)
+    img = frame()
+    msaa = True
+    if img.std() < BLANK_STD:
+        disable_msaa(env)
+        img, msaa = frame(), False
+    who = renderer_name()
+    if img.std() < BLANK_STD:
+        raise RuntimeError(f"[render] {who}: frames are blank even without MSAA (pixel std {img.std():.2f}). "
+                           "Rendering does not work in this environment; nothing was trained.")
+    print(f"[render] {who} | MSAA {'on' if msaa else 'off (blank with MSAA on this renderer)'} | "
+          f"test frame mean {img.mean():.1f}, std {img.std():.1f}", flush=True)
+    return {"renderer": who, "msaa": msaa}
 
 
 def intrinsics(env):

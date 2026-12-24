@@ -306,3 +306,35 @@ def test_resume_ignores_checkpoints_from_before_the_render_fix(tmp_path, monkeyp
     test_train_loop_smoke_with_fake_simulator(tmp_path, monkeypatch)      # trains 3 + 1 steps from scratch
     assert "IGNORING" in capsys.readouterr().out
     assert (tmp_path / "last.pt.before_render_fix").exists()
+
+
+def _fake_env(blank_with_msaa, blank_without=False):
+    import types
+    quality = types.SimpleNamespace(offsamples=4)
+    model = types.SimpleNamespace(_model=types.SimpleNamespace(vis=types.SimpleNamespace(quality=quality)))
+    rebuilt = []
+    ctx = types.SimpleNamespace(gl_ctx=types.SimpleNamespace(make_current=lambda: None),
+                                con=types.SimpleNamespace(free=lambda: None),
+                                _set_mujoco_context_and_buffers=lambda: rebuilt.append(True))
+
+    def render(camera_name, height, width, depth):
+        blank = (blank_with_msaa and quality.offsamples > 0) or (blank_without and quality.offsamples == 0)
+        if blank:
+            return np.zeros((height, width, 3), np.uint8)
+        return np.random.default_rng(0).integers(0, 255, (height, width, 3), dtype=np.uint8)
+
+    sim = types.SimpleNamespace(_render_context_offscreen=ctx, model=model, render=render)
+    return types.SimpleNamespace(sim=sim), quality, rebuilt
+
+
+def test_check_renderer_turns_msaa_off_only_when_frames_are_blank(monkeypatch):
+    """Kaggle: Mesa llvmpipe returned blank frames with MSAA; the team's OSMesa hotfix sets offsamples = 0."""
+    monkeypatch.setattr(pr, "gl_make_current", lambda env: None)
+    monkeypatch.setattr(pr, "renderer_name", lambda: "fake")
+    env, q, rebuilt = _fake_env(blank_with_msaa=False)
+    assert pr.check_renderer(env)["msaa"] and q.offsamples == 4 and not rebuilt     # GPU: untouched
+    env, q, rebuilt = _fake_env(blank_with_msaa=True)
+    assert not pr.check_renderer(env)["msaa"] and q.offsamples == 0 and rebuilt     # software GL: rebuilt
+    env, q, rebuilt = _fake_env(blank_with_msaa=True, blank_without=True)
+    with pytest.raises(RuntimeError, match="blank even without MSAA"):
+        pr.check_renderer(env)
