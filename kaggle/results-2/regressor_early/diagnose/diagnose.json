@@ -1,0 +1,50 @@
+{
+  "ckpt": "/kaggle/working/regressor_early/pose_regressor.pt",
+  "fusion": "early",
+  "device": "cuda",
+  "render_probe": {
+    "renderer": "? / ?",
+    "ms_per_frame": 0.63,
+    "frames": 30
+  },
+  "cache_stats": {
+    "frames": 900,
+    "mean_brightness": 52.55,
+    "median_pixel_std": 70.25,
+    "frac_blank": 0.0,
+    "frac_unique": 0.0011,
+    "within_group_absdiff": 0.0,
+    "between_group_absdiff": 0.0
+  },
+  "probe_stats": {
+    "frames": 30,
+    "mean_brightness": 52.56,
+    "median_pixel_std": 70.26,
+    "frac_blank": 0.0,
+    "frac_unique": 0.4333,
+    "within_group_absdiff": null,
+    "between_group_absdiff": 0.001
+  },
+  "train_cache_stats": {
+    "frames": 600,
+    "mean_brightness": 59.92,
+    "median_pixel_std": 71.75,
+    "frac_blank": 0.0,
+    "frac_unique": 0.0017,
+    "within_group_absdiff": 0.0,
+    "between_group_absdiff": 0.0
+  },
+  "render_verdict": "PROBLEM: only 0% of frames are distinct; frames from different cameras are nearly identical | TRAINING CACHE PROBLEM: only 0% of frames are distinct; frames from different cameras are nearly identical",
+  "sensitivity_train_dist": {
+    "shuffled": {
+      "off_change_rel": 0.0,
+      "mag_change_rel": 0.0
+    },
+    "black": {
+      "off_change_rel": 3.9452,
+      "mag_change_rel": 3.5314
+    }
+  },
+  "within_episode_spread": 0.0,
+  "image_use_verdict": "IGNORES THE IMAGE: a frame from another camera barely changes the prediction"
+}
