@@ -56,6 +56,7 @@ CAM_CFG = dict(workspace_center=(0.0, 0.0, 0.8), cube_size=0.3, min_distance=0.7
 _g = np.linspace(-0.2, 0.2, 5)
 SCENE_POINTS = np.array([(x, y, z) for x in _g for y in _g for z in (0.80, 0.95)], dtype=np.float32)
 VAL_NOISE_SEED = 4321
+FRAMES_VERSION = 2       # 2 = rendering fixed (GL context re-attached per frame); older checkpoints saw garbage frames
 CAM_SEED_TRAIN, CAM_SEED_VAL = 11, 777
 STATS_KEYS = ("rot_before", "rot_after", "rot_after_avg", "trans_before", "trans_after", "trans_after_avg")
 
@@ -255,7 +256,22 @@ def make_env(dataset_path):
     env = suite.make(env_name=env_cfg["env_name"], camera_names=["agentview"], **kw)
     env.reset()
     import OpenGL.GL  # noqa: F401  (after suite.make, as in train.py)
+    import gc
+    gc.collect()          # free the contexts of simulators replaced by reset() now, not in the middle of rendering
+    gl_make_current(env)
     return env
+
+
+def gl_make_current(env):
+    """Re-attach this env's GL context to the thread before rendering.
+
+    robosuite never does this after creating the context, and freeing an old context (a simulator replaced by
+    env.reset(), collected later by the garbage collector) calls eglReleaseThread(), which detaches the CURRENT
+    context too. Rendering then silently returns uninitialised memory (same garbage every frame, ~0.5 ms/frame).
+    """
+    ctx = getattr(env.sim, "_render_context_offscreen", None)
+    if ctx is not None and hasattr(ctx, "gl_ctx"):
+        ctx.gl_ctx.make_current()
 
 
 def intrinsics(env):
@@ -273,7 +289,18 @@ def render(env, state, c2w):
     q = Rotation.from_matrix(c2w[:3, :3]).as_quat()
     env.sim.model.cam_quat[cam_id] = [q[3], q[0], q[1], q[2]]
     env.sim.forward()
+    gl_make_current(env)
     return np.flipud(env.sim.render(camera_name="agentview", height=IMG, width=IMG, depth=False)).copy()
+
+
+def assert_real_frames(imgs, groups, what):
+    """Stop instead of training on garbage: frames must be distinct, non-blank, and differ between cameras."""
+    stats = image_stats(imgs, groups)
+    verdict = render_verdict(stats)
+    if verdict.startswith("PROBLEM"):
+        raise RuntimeError(f"[cache] {what}: rendering is broken ({verdict}; stats {stats}). Nothing was trained. "
+                           "Check MUJOCO_GL=egl / PYOPENGL_PLATFORM=egl and the render check cell.")
+    return stats
 
 
 def build_cache(env, dataset_path, path, demos, n_groups, frames_per_group, cam_seed, what):
@@ -283,7 +310,10 @@ def build_cache(env, dataset_path, path, demos, n_groups, frames_per_group, cam_
         z = np.load(path + ".npz")
         if len(z["c2w"]) == n_groups * frames_per_group:
             print(f"[cache] {what}: reusing {path}.npz ({len(z['c2w'])} frames)", flush=True)
-            return {"imgs": np.load(path + "_imgs.npy"), "c2w": z["c2w"], "group": z["group"]}
+            imgs = np.load(path + "_imgs.npy")
+            k = min(len(imgs), 60 * frames_per_group)
+            assert_real_frames(imgs[:k], z["group"][:k], what + " (cached)")
+            return {"imgs": imgs, "c2w": z["c2w"], "group": z["group"]}
     rng = np.random.default_rng(cam_seed)
     demos = list(demos)
     with h5py.File(dataset_path, "r") as f:
@@ -299,6 +329,9 @@ def build_cache(env, dataset_path, path, demos, n_groups, frames_per_group, cam_
         for ts in rng.choice(len(states[d]), size=frames_per_group, replace=False):
             imgs[i], c2w[i] = render(env, states[d][ts], pose), pose
             i += 1
+        if g + 1 == min(n_groups, 20):     # fail fast, before spending time on the rest
+            st = assert_real_frames(imgs[:i], group[:i], what)
+            print(f"[cache] {what}: first {i} frames look real: {st}", flush=True)
         if (g + 1) % max(1, n_groups // 10) == 0:
             el = time.time() - t0
             print(f"[cache] {what}: {i}/{n} frames, {1000 * el / i:.1f} ms/frame, ~{el / i * (n - i) / 60:.1f} min left",
@@ -491,8 +524,16 @@ def train(a):
 
     step, best = 0, float("inf")
     last = os.path.join(a.out_dir, "last.pt")
-    if os.path.exists(last):
-        ck = torch.load(last, map_location="cpu", weights_only=False)
+    ck = torch.load(last, map_location="cpu", weights_only=False) if os.path.exists(last) else None
+    if ck is not None and ck.get("frames_version") != FRAMES_VERSION:
+        # saved before the rendering fix: trained on garbage frames, never resume from it
+        print(f"IGNORING {last}: saved before the rendering fix (frames_version {ck.get('frames_version')}); "
+              "starting a new run", flush=True)
+        for fn in ("last.pt", "best_model.pt", "history.csv"):
+            if os.path.exists(os.path.join(a.out_dir, fn)):
+                os.replace(os.path.join(a.out_dir, fn), os.path.join(a.out_dir, fn + ".before_render_fix"))
+        ck = None
+    if ck is not None:
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         scaler.load_state_dict(ck["scaler"]); step, best = ck["step"], ck["best"]
         print(f"resumed from {last} at step {step}", flush=True)
@@ -561,7 +602,7 @@ def train(a):
                 _save(os.path.join(a.out_dir, "best_model.pt"), {"model": model.state_dict(), "step": step})
         if step % 1000 == 0 or step == a.steps:
             _save(last, {"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                         "scaler": scaler.state_dict(), "step": step, "best": best})
+                         "scaler": scaler.state_dict(), "step": step, "best": best, "frames_version": FRAMES_VERSION})
 
     best_ck = torch.load(os.path.join(a.out_dir, "best_model.pt"), map_location="cpu", weights_only=False)
     model.load_state_dict(best_ck["model"])

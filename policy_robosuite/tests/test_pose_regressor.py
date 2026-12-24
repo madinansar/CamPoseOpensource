@@ -271,3 +271,38 @@ def test_diagnose_end_to_end_with_fake_simulator(tmp_path, monkeypatch):
     assert set(res["sensitivity_train_dist"]) == {"shuffled", "black"}
     rows = list(__import__("csv").DictReader(open(tmp_path / "diag" / "diagnose_ablation.csv")))
     assert len(rows) == 3 * len(pr.ABLATION_CONDS) and {r["images"] for r in rows} == {"real", "shuffled", "black"}
+
+
+def test_render_reattaches_gl_context_every_frame():
+    """Kaggle bug: a garbage-collected old context detached the current one, so renders returned garbage."""
+    import types
+    calls = []
+    ctx = types.SimpleNamespace(gl_ctx=types.SimpleNamespace(make_current=lambda: calls.append("current")))
+    model = types.SimpleNamespace(camera_name2id=lambda name: 0, cam_pos=np.zeros((1, 3)), cam_quat=np.zeros((1, 4)))
+
+    def fake_render(camera_name, height, width, depth):
+        calls.append("render")
+        return np.zeros((height, width, 3), np.uint8)
+
+    sim = types.SimpleNamespace(_render_context_offscreen=ctx, model=model, set_state_from_flattened=lambda s: None,
+                                forward=lambda: None, render=fake_render)
+    env = types.SimpleNamespace(sim=sim)
+    for _ in range(2):
+        pr.render(env, None, _poses(1)[0])
+    assert calls == ["current", "render", "current", "render"]
+
+
+def test_cache_check_stops_on_garbage_frames():
+    groups = np.repeat(np.arange(10), 2)
+    same = np.repeat(np.random.default_rng(0).integers(0, 255, (1, 256, 256, 3), dtype=np.uint8), 20, 0)
+    with pytest.raises(RuntimeError, match="rendering is broken"):
+        pr.assert_real_frames(same, groups, "train")
+    real = np.random.default_rng(1).integers(0, 255, (20, 256, 256, 3), dtype=np.uint8)
+    assert pr.assert_real_frames(real, groups, "train")["frac_unique"] == 1.0
+
+
+def test_resume_ignores_checkpoints_from_before_the_render_fix(tmp_path, monkeypatch, capsys):
+    torch.save({"step": 20000, "best": 1.0, "model": {}, "opt": {}, "sched": {}, "scaler": {}}, tmp_path / "last.pt")
+    test_train_loop_smoke_with_fake_simulator(tmp_path, monkeypatch)      # trains 3 + 1 steps from scratch
+    assert "IGNORING" in capsys.readouterr().out
+    assert (tmp_path / "last.pt.before_render_fix").exists()
