@@ -300,21 +300,45 @@ def renderer_name():
 
 
 def check_renderer(env):
-    """Render the reset scene from the default camera; if it is blank, retry without MSAA; stop if still blank."""
-    def frame():
-        gl_make_current(env)
-        return env.sim.render(camera_name="agentview", height=IMG, width=IMG, depth=False)
-    img = frame()
+    """Render the reset scene from two camera positions 15 cm apart. A working renderer gives two non-blank,
+    different images. Blank or identical (leftover memory) -> retry without MSAA -> stop if still broken."""
+    cam_id = env.sim.model.camera_name2id("agentview")
+
+    def frames():
+        out = []
+        pos = np.array(env.sim.model.cam_pos[cam_id], copy=True)
+        for shift in (0.0, 0.15):
+            env.sim.model.cam_pos[cam_id] = pos + np.array([0.0, shift, 0.0])
+            env.sim.forward()
+            gl_make_current(env)
+            out.append(np.array(env.sim.render(camera_name="agentview", height=IMG, width=IMG, depth=False)))
+        env.sim.model.cam_pos[cam_id] = pos
+        env.sim.forward()
+        return out
+
+    def problem(a, b):
+        if min(a.std(), b.std()) < BLANK_STD:
+            return f"blank frames (pixel std {min(a.std(), b.std()):.2f})"
+        diff = np.abs(a.astype(np.int16) - b.astype(np.int16)).mean()
+        if diff < 1.0:
+            return f"a camera 15 cm away gives the same image (mean abs diff {diff:.3f}): leftover memory, not a render"
+        return None
+
     msaa = True
-    if img.std() < BLANK_STD:
+    err = problem(*frames())
+    if err:
+        print(f"[render] {err} with MSAA -> retrying with MSAA off", flush=True)
         disable_msaa(env)
-        img, msaa = frame(), False
+        msaa = False
+        a, b = frames()
+        err = problem(a, b)
     who = renderer_name()
-    if img.std() < BLANK_STD:
-        raise RuntimeError(f"[render] {who}: frames are blank even without MSAA (pixel std {img.std():.2f}). "
-                           "Rendering does not work in this environment; nothing was trained.")
-    print(f"[render] {who} | MSAA {'on' if msaa else 'off (blank with MSAA on this renderer)'} | "
-          f"test frame mean {img.mean():.1f}, std {img.std():.1f}", flush=True)
+    if err:
+        raise RuntimeError(f"[render] {who}: {err}, also without MSAA. Rendering does not work in this "
+                           "environment; nothing was trained.")
+    a, b = frames()
+    print(f"[render] {who} | MSAA {'on' if msaa else 'off'} | test frames mean {a.mean():.1f}, std {a.std():.1f}, "
+          f"differ by {np.abs(a.astype(np.int16) - b.astype(np.int16)).mean():.1f} between cameras", flush=True)
     return {"renderer": who, "msaa": msaa}
 
 

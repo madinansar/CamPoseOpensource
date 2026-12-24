@@ -308,10 +308,11 @@ def test_resume_ignores_checkpoints_from_before_the_render_fix(tmp_path, monkeyp
     assert (tmp_path / "last.pt.before_render_fix").exists()
 
 
-def _fake_env(blank_with_msaa, blank_without=False):
+def _fake_env(blank_with_msaa, blank_without=False, garbage=False):
     import types
     quality = types.SimpleNamespace(offsamples=4)
-    model = types.SimpleNamespace(_model=types.SimpleNamespace(vis=types.SimpleNamespace(quality=quality)))
+    model = types.SimpleNamespace(_model=types.SimpleNamespace(vis=types.SimpleNamespace(quality=quality)),
+                                  camera_name2id=lambda name: 0, cam_pos=np.zeros((1, 3)))
     rebuilt = []
     ctx = types.SimpleNamespace(gl_ctx=types.SimpleNamespace(make_current=lambda: None),
                                 con=types.SimpleNamespace(free=lambda: None),
@@ -321,9 +322,10 @@ def _fake_env(blank_with_msaa, blank_without=False):
         blank = (blank_with_msaa and quality.offsamples > 0) or (blank_without and quality.offsamples == 0)
         if blank:
             return np.zeros((height, width, 3), np.uint8)
-        return np.random.default_rng(0).integers(0, 255, (height, width, 3), dtype=np.uint8)
+        seed = 0 if garbage else int(1000 * model.cam_pos[0, 1])      # a real renderer: image depends on camera
+        return np.random.default_rng(seed).integers(0, 255, (height, width, 3), dtype=np.uint8)
 
-    sim = types.SimpleNamespace(_render_context_offscreen=ctx, model=model, render=render)
+    sim = types.SimpleNamespace(_render_context_offscreen=ctx, model=model, render=render, forward=lambda: None)
     return types.SimpleNamespace(sim=sim), quality, rebuilt
 
 
@@ -336,5 +338,15 @@ def test_check_renderer_turns_msaa_off_only_when_frames_are_blank(monkeypatch):
     env, q, rebuilt = _fake_env(blank_with_msaa=True)
     assert not pr.check_renderer(env)["msaa"] and q.offsamples == 0 and rebuilt     # software GL: rebuilt
     env, q, rebuilt = _fake_env(blank_with_msaa=True, blank_without=True)
-    with pytest.raises(RuntimeError, match="blank even without MSAA"):
+    with pytest.raises(RuntimeError, match="blank frames.*also without MSAA"):
         pr.check_renderer(env)
+
+
+def test_check_renderer_rejects_identical_garbage_frames(monkeypatch):
+    """Kaggle run 3: leftover memory (mean ~58, std ~76) is not blank, but identical for every camera."""
+    monkeypatch.setattr(pr, "gl_make_current", lambda env: None)
+    monkeypatch.setattr(pr, "renderer_name", lambda: "fake")
+    env, q, rebuilt = _fake_env(blank_with_msaa=False, garbage=True)
+    with pytest.raises(RuntimeError, match="same image"):
+        pr.check_renderer(env)
+    assert rebuilt                        # tried without MSAA first
